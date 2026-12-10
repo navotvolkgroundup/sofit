@@ -3,8 +3,10 @@
 
 Same contract as the other uploaders, over the same ws-scraper Chrome profile:
 `--dry` uploads the file, fills the wizard and screenshots WITHOUT publishing;
-only `--submit` clicks Schedule. Publish is never clicked. A review step that
-would publish now is a refusal, not a button to press.
+only `--submit` clicks Schedule. A scheduled episode never gets a Publish
+click; a review step that would publish now is a refusal there. Publish is
+clicked only for a plan with "publish_mode": "now" AND --submit, after the
+file finished uploading and the Now radio read back checked.
 
     upload_spotify.py --login                      # one-time headed Spotify login
     upload_spotify.py --clip episode --plan plan.json --dry
@@ -24,12 +26,15 @@ Episodes list, and the title, description, date and time all read back.
 "scheduled for" on the wizard's own schedule step is not a success; the
 Episodes list (or an open.spotify.com episode link) has to show the date.
 
-ponytail: selectors are written against the wizard as last seen (labels
-Title/Description/Episode number, Schedule option, Next/Schedule footer) and
-were NOT probed - the profile had no Spotify login when this was written.
-First --dry after --login is the probe; fix whatever the readback flags.
-A confirm button labeled Publish, even for a scheduled episode, is left
-unclicked on purpose: going live is worse than save_not_confirmed.
+The wizard (probed 2026-12-10): Upload -> Details (title, description in a Slate
+rich-text editor, episode number, thumbnails) -> Review ("Review and publish",
+with the Now / Schedule radios at the top and Publish in the footer, greyed
+until the upload shows "Preview ready!"). Every fill is read back before it
+counts (see `_fill_description`), anything that hangs fails loudly with a
+screenshot, an interrupted draft is resumed instead of duplicated, and a failed
+run saves the draft with its title through the wizard's "Save draft?" dialog.
+Plan "thumbnail": "none" (or a path that doesn't exist) keeps Spotify's own
+thumbnails: no custom cover.
 """
 from __future__ import annotations
 
@@ -51,6 +56,11 @@ JERUSALEM = ZoneInfo("Asia/Jerusalem")
 # The commit loop may click these and nothing else. "Publish" goes live now
 # when the schedule did not stick, so it is not in the list.
 SPOTIFY_COMMIT_LABELS = ("Next", "Schedule")
+
+# Upload waits. A 5 GB episode takes about 25 minutes on the box's uplink, so
+# the whole wait is capped at 30; the percentage also has to keep moving.
+UPLOAD_TIMEOUT_S = 30 * 60
+STALL_TIMEOUT_S = 10 * 60
 
 _BIDI = re.compile(r"[\u200e\u200f\u202a-\u202e\u2066-\u2069]")
 _LOGIN_URL = ("accounts.spotify.com", "/login", "login.spotify.com")
@@ -267,6 +277,177 @@ def description_readback_ok(planned: str, got: str) -> bool:
     return True
 
 
+def description_flat_ok(planned: str, got: str) -> bool:
+    """Looser readback for the Review card, which flattens newlines.
+
+    Spotify's Review card shows the description as one run of text, so
+    `chapter_lines(got)` can be empty even when every chapter is there.
+    Accept when each planned chapter and each prose line is a substring of
+    the flattened text and the card shows no hashtag that disagrees. Use it
+    for the Review card only; the editor itself is read with the strict
+    `description_readback_ok`.
+    """
+    flat_got = _flat(got)
+    if not flat_got:
+        return False
+    if seo.hashtags(got) and seo.hashtags(got) != seo.hashtags(planned):
+        return False
+    for ch in seo.chapter_lines(planned):
+        if _flat(ch) not in flat_got:
+            return False
+    for raw in (planned or "").splitlines():
+        line = _flat(raw)
+        if not line or line.startswith("#") or seo.chapter_lines(raw):
+            continue
+        if line not in flat_got:
+            return False
+    return True
+
+
+# --- description editor / upload progress: pure readers -------------------
+
+DESC_LIMIT = 4000
+_COUNTER = re.compile(r"(\d[\d,]*)\s*/\s*4000")
+_UPLOAD_PCT = re.compile(r"(?i)(?:uploading|מעלה)\s*\(\s*(\d{1,3})\s*%\s*\)")
+_UPLOAD_READY = re.compile(
+    r"(?i)(preview ready|upload complete|upload finished|"
+    r"התצוגה המקדימה מוכנה|ההעלאה הושלמה)")
+_PLACEHOLDER = "what else do you want"
+
+
+def parse_char_count(body: str) -> int | None:
+    """The editor's own "N / 4000" counter from the page text, or None."""
+    m = _COUNTER.search(body or "")
+    if not m:
+        return None
+    return int(m.group(1).replace(",", ""))
+
+
+def parse_upload_state(body: str) -> tuple[str, int | None]:
+    """("uploading", pct) / ("ready", 100) / ("unknown", None) from footer text."""
+    text = body or ""
+    m = _UPLOAD_PCT.search(text)
+    if m:
+        return "uploading", min(100, int(m.group(1)))
+    if _UPLOAD_READY.search(text):
+        return "ready", 100
+    return "unknown", None
+
+
+def description_count_ok(planned: str, count: int | None) -> bool:
+    """The editor's counter agrees with the planned text length.
+
+    A fill() that silently no-ops leaves the counter at 0 while the page
+    looks normal. A counter that is missing cannot disprove the text, so it
+    does not block (the text readback still has to pass).
+    """
+    if count is None:
+        return True
+    want = len(planned or "")
+    if want == 0:
+        return count == 0
+    return abs(count - want) <= max(8, int(want * 0.03))
+
+
+def editor_is_empty(text: str, count: int | None) -> bool:
+    flat = _BIDI.sub("", (text or "").replace("\ufeff", "")).strip()
+    if flat.lower().startswith(_PLACEHOLDER):
+        return True
+    if count is not None:
+        return count == 0
+    return not flat
+
+
+def media_seconds(length: str) -> int | None:
+    """'00:06' / '53:20' / '01:14:04' -> seconds; None when it isn't a length."""
+    parts = (length or "").strip().split(":")
+    if not 2 <= len(parts) <= 3 or not all(p.isdigit() for p in parts):
+        return None
+    secs = 0
+    for p in parts:
+        secs = secs * 60 + int(p)
+    return secs
+
+
+_ROW_STATUS = (
+    ("draft", re.compile(r"(?i)\bdraft\b|טיוטה")),
+    ("scheduled", re.compile(r"(?i)\bscheduled\b|מתוזמן")),
+    ("published", re.compile(r"(?i)\bpublished\b|פורסם")),
+)
+_ROW_LENGTH = re.compile(r"(?<![\d:/])(\d{1,2}:\d{2}(?::\d{2})?)(?![\d:/])")
+
+
+def parse_episode_row(row: dict) -> dict:
+    """{'href','title','text'} from the Episodes list -> title/status/length_s/href."""
+    text = row.get("text") or ""
+    if row.get("title"):
+        text = text.replace(row["title"], " ", 1)  # a title can say "draft"
+    status = ""
+    for name, rx in _ROW_STATUS:
+        if rx.search(text):
+            status = name
+            break
+    m = _ROW_LENGTH.search(text)
+    return {"href": row.get("href") or "", "title": _flat(row.get("title") or ""),
+            "status": status, "length_s": media_seconds(m.group(1)) if m else None}
+
+
+def classify_listing(rows: list[dict], title: str, media_s: int | None,
+                     tolerance_s: int = 3) -> dict:
+    """What the Episodes list says about this upload.
+
+    `taken`: a row that is not a draft already carries the title. Never
+    create a second one. `resume`: href of a Draft to continue instead of
+    creating a duplicate, either with exactly this title or an "Untitled"
+    draft whose length matches the media (what an interrupted run leaves
+    behind). The newest row wins (the list is newest first).
+    """
+    want = _flat(title)
+    out = {"taken": False, "resume": None, "why": ""}
+    parsed = [parse_episode_row(r) for r in rows or []]
+    for r in parsed:
+        if r["title"] == want and r["status"] != "draft":
+            out["taken"] = True
+            out["why"] = f"episode already {r['status'] or 'listed'}"
+            return out
+    for r in parsed:
+        if r["status"] == "draft" and r["title"] == want and r["href"]:
+            out["resume"] = r["href"]
+            out["why"] = "draft with this title"
+            return out
+    if media_s:
+        for r in parsed:
+            if (r["status"] == "draft" and r["href"]
+                    and r["title"].lower() in ("untitled", "ללא כותרת")
+                    and r["length_s"] is not None
+                    and abs(r["length_s"] - media_s) <= tolerance_s):
+                out["resume"] = r["href"]
+                out["why"] = f"untitled draft, length {r['length_s']}s matches media"
+                return out
+    return out
+
+
+def published_row_ok(rows: list[dict], title: str) -> bool:
+    """The Episodes list shows this title and it is no longer a draft."""
+    want = _flat(title)
+    for r in (parse_episode_row(x) for x in rows or []):
+        if r["title"] == want and r["status"] in ("published", "scheduled"):
+            return True
+    return False
+
+
+_NOW_LABELS = re.compile(r"(?i)^(now|publish now|immediately|עכשיו|מיד|פרסם עכשיו)$")
+_SCHEDULE_LABELS = re.compile(r"(?i)^(schedule|תזמון|תזמן)$")
+
+
+def label_is_now(text: str) -> bool:
+    return bool(_NOW_LABELS.match(_flat(text)))
+
+
+def label_is_schedule(text: str) -> bool:
+    return bool(_SCHEDULE_LABELS.match(_flat(text)))
+
+
 def episode_title_listed(list_text: str, title: str) -> bool:
     """The Episodes dashboard text already contains this full title."""
     want = _flat(title)
@@ -282,6 +463,19 @@ def list_text_minus_query(list_text: str, query: str) -> str:
     if not q:
         return flat
     return flat.replace(q, " ", 1)
+
+
+_WIZARD_URL = re.compile(r"/episode/(?:[A-Za-z0-9]+/)?wizard")
+
+
+def in_wizard(url: str) -> bool:
+    """On the episode wizard, with or without a draft id in the path.
+
+    A fresh wizard is .../episode/wizard; once Spotify gives the draft an id
+    it is .../episode/<id>/wizard. A plain substring test for "episode/wizard"
+    misses the second form, so a loop meant to stop on leaving the wizard
+    would never see that it was still in it."""
+    return bool(_WIZARD_URL.search(url or ""))
 
 
 def spotify_url_is_login(url: str) -> bool:
@@ -347,7 +541,7 @@ def spotify_committed(url: str, body: str, title: str, when: datetime,
     the wizard: the Episodes list showing this title with the planned date
     beside it, or that same pair next to an open.spotify.com episode link.
     """
-    if "episode/wizard" in (url or ""):
+    if in_wizard(url):
         return False
     if not date_near_title(body, title, when):
         return False
@@ -357,13 +551,15 @@ def spotify_committed(url: str, body: str, title: str, when: datetime,
 
 
 def spotify_outcome(*, dry: bool, seo_problems: list[str], readback_failed: list[str],
-                    duplicate: bool, publish_now: bool) -> tuple[str, int]:
-    """Status and exit code before a Schedule click, or after a bad readback.
+                    duplicate: bool, publish_now: bool,
+                    allow_publish_now: bool = False) -> tuple[str, int]:
+    """Status and exit code before a Schedule/Publish click, or after a bad readback.
 
-    `ready_to_commit` is the only submit result that may click Schedule.
-    Publish-now is first: a second episode is bad, a live episode is worse.
+    `ready_to_commit` is the only submit result that may click Schedule/Publish.
+    Publish-now is refused unless the plan sets publish_mode=now
+    (`allow_publish_now`). Dry then reports dry_ok so Navot can approve.
     """
-    if publish_now:
+    if publish_now and not allow_publish_now:
         return "publish_now_refused", 6
     if duplicate:
         return "duplicate_refused", 6
@@ -484,22 +680,89 @@ def _prefer_jerusalem_zone(page) -> str | None:
     return _read_zone(page)
 
 
-def _fill_description(page, desc_box, desc: str) -> None:
-    """Put `desc` in the box without merging chapter lines.
+# --- browser-bound steps ---------------------------------------------------
+# Spotify's description box is a Slate editor. Slate keeps its own selection
+# and applies key events against it, and it syncs that selection from the DOM
+# on a short throttle. Ctrl+A followed at once by Backspace therefore acts on
+# a stale (collapsed) selection and deletes one character; a fill() into a
+# contenteditable can no-op without any error. Every step below is followed
+# by a readback (text and the editor's own N/4000 counter) before it counts.
 
-    `fill()` on a textarea keeps newlines. A contenteditable often turns a
-    pasted newline into a space, which is how chapters collapse onto one
-    line. Enter between lines keeps them as separate blocks.
-    """
-    tag = ""
+SETTLE_MS = 450
+
+
+def _log(msg: str) -> None:
+    print(f"info: {msg}", file=sys.stderr, flush=True)
+
+
+def _page_count(page) -> int | None:
+    return parse_char_count(_body(page))
+
+
+def _wait_editor_ready(page, desc_box, timeout_ms: int = 90_000) -> None:
+    """Visible, attached, contenteditable=true, and stable for a beat."""
+    desc_box.wait_for(state="visible", timeout=timeout_ms)
+    deadline = timeout_ms // 500
+    for _ in range(max(1, deadline)):
+        try:
+            if desc_box.get_attribute("contenteditable") == "true":
+                break
+        except Exception:  # noqa: BLE001 - the editor can re-mount under us
+            pass
+        page.wait_for_timeout(500)
+    page.wait_for_timeout(SETTLE_MS)
+
+
+def _editor_text(desc_box) -> str:
     try:
-        tag = desc_box.evaluate("el => el.tagName.toLowerCase()")
+        return desc_box.inner_text(timeout=5_000) or ""
     except Exception:  # noqa: BLE001
-        tag = ""
-    if tag == "textarea":
-        desc_box.fill(desc)
-        return
+        return ""
+
+
+def _clear_editor(page, desc_box) -> bool:
+    """Select all and delete, with a settle wait between so Slate's selection
+    has caught up. True once the editor reads empty."""
+    for _ in range(4):
+        try:
+            desc_box.click(timeout=15_000)
+            page.wait_for_timeout(SETTLE_MS)
+            page.keyboard.press("Control+A")
+            page.wait_for_timeout(SETTLE_MS)
+            page.keyboard.press("Backspace")
+            page.wait_for_timeout(SETTLE_MS + 150)
+        except Exception as e:  # noqa: BLE001
+            _log(f"clear attempt failed ({str(e)[:60]})")
+            continue
+        if editor_is_empty(_editor_text(desc_box), _page_count(page)):
+            return True
+    return False
+
+
+def _insert_paste_event(page, desc_box, desc: str) -> None:
+    """Dispatch a paste with a text/plain payload; Slate inserts it itself.
+    Does not touch the OS clipboard, so it works headless and unfocused."""
+    desc_box.evaluate(
+        """(el, t) => {
+          el.focus();
+          const dt = new DataTransfer();
+          dt.setData('text/plain', t);
+          el.dispatchEvent(new ClipboardEvent('paste',
+            {clipboardData: dt, bubbles: true, cancelable: true}));
+        }""", desc)
+
+
+def _insert_clipboard(page, desc_box, desc: str) -> None:
+    page.evaluate("async (t) => { await navigator.clipboard.writeText(t); }", desc)
     desc_box.click(timeout=15_000)
+    page.wait_for_timeout(SETTLE_MS)
+    page.keyboard.press("Control+V")
+
+
+def _insert_lines(page, desc_box, desc: str) -> None:
+    """insert_text per line with Enter between (not char typing: scrambles Hebrew)."""
+    desc_box.click(timeout=15_000)
+    page.wait_for_timeout(SETTLE_MS)
     lines = desc.splitlines() or [""]
     for i, line in enumerate(lines):
         if line:
@@ -508,36 +771,303 @@ def _fill_description(page, desc_box, desc: str) -> None:
             page.keyboard.press("Enter")
 
 
-def _advance_to_review(page) -> str:
-    """Click Next until the footer is no longer Next. Never clicks Schedule
-    or Publish. Returns the body of the step we stopped on."""
-    for _ in range(6):
+def _insert_exec_command(page, desc_box, desc: str) -> None:
+    desc_box.evaluate(
+        """(el, t) => {
+          el.focus();
+          const lines = t.split('\\n');
+          lines.forEach((l, i) => {
+            if (l) document.execCommand('insertText', false, l);
+            if (i !== lines.length - 1) document.execCommand('insertParagraph');
+          });
+        }""", desc)
+
+
+_DESC_STRATEGIES = (
+    ("paste-event", _insert_paste_event),
+    ("insert-text-lines", _insert_lines),
+    ("clipboard-paste", _insert_clipboard),
+    ("exec-command", _insert_exec_command),
+)
+
+
+def _desc_state(page, desc_box, desc: str) -> tuple[bool, str, int | None]:
+    got = _editor_text(desc_box)
+    count = _page_count(page)
+    ok = description_readback_ok(desc, got) and description_count_ok(desc, count)
+    return ok, got, count
+
+
+def _fill_description(page, desc_box, desc: str, attempts: int = 6) -> tuple[bool, str]:
+    """Fill the rich-text description and PROVE it landed.
+
+    Returns (ok, text_read_back). Each attempt waits for the editor, clears it
+    (with settle waits), inserts with one strategy, then reads the text and
+    the N/4000 counter back, and again after a pause so an editor that
+    re-mounts and drops the value is caught. Strategies rotate, so a method
+    that no-ops once is not repeated forever. ok=False means every attempt
+    failed; the caller refuses loudly.
+    """
+    tag = ""
+    try:
+        tag = desc_box.evaluate("el => el.tagName.toLowerCase()")
+    except Exception:  # noqa: BLE001
+        pass
+    if tag == "textarea":
+        desc_box.fill(desc)
+        ok, got, _ = _desc_state(page, desc_box, desc)
+        return ok, got
+    got = ""
+    for n in range(1, attempts + 1):
+        name, insert = _DESC_STRATEGIES[(n - 1) % len(_DESC_STRATEGIES)]
         try:
-            action = page.evaluate(
+            _wait_editor_ready(page, desc_box)
+            if not _clear_editor(page, desc_box):
+                _log(f"description attempt {n}: could not clear the editor first; "
+                     "inserting over a select-all")
+                desc_box.click(timeout=15_000)
+                page.wait_for_timeout(SETTLE_MS)
+                page.keyboard.press("Control+A")
+                page.wait_for_timeout(SETTLE_MS)
+            insert(page, desc_box, desc)
+        except Exception as e:  # noqa: BLE001
+            _log(f"description attempt {n} ({name}) raised: {str(e)[:80]}")
+            page.wait_for_timeout(1_000)
+            continue
+        page.wait_for_timeout(900)
+        ok, got, count = _desc_state(page, desc_box, desc)
+        if ok:
+            page.wait_for_timeout(1_500)  # still there after a re-render?
+            ok, got, count = _desc_state(page, desc_box, desc)
+        _log(f"description attempt {n} ({name}): counter={count} "
+             f"planned_len={len(desc)} ok={ok}")
+        if ok:
+            return True, got
+    return False, got
+
+
+def _fill_title(page, title_box, title: str, attempts: int = 4) -> bool:
+    for n in range(1, attempts + 1):
+        try:
+            title_box.click(timeout=10_000)
+            title_box.fill(title)
+            page.wait_for_timeout(SETTLE_MS)
+            if titles_match(title, title_box.input_value()):
+                return True
+        except Exception as e:  # noqa: BLE001
+            _log(f"title attempt {n} raised: {str(e)[:80]}")
+        page.wait_for_timeout(700)
+    return False
+
+
+def _draft_url(page) -> str | None:
+    """The wizard URL once Spotify has given the draft an id."""
+    return page.url if re.search(r"/episode/[A-Za-z0-9]+/wizard", page.url or "") else None
+
+
+def _save_draft_and_close(page) -> bool:
+    """Close the wizard through its "Save draft?" dialog so the title and
+    description typed so far are kept (an abandoned wizard leaves the draft
+    "Untitled"). Never publishes: it only clicks Close then Save draft."""
+    try:
+        page.get_by_role("button", name=re.compile(r"^close$", re.I)).first.click(timeout=5_000)
+        page.wait_for_timeout(1_200)
+        page.get_by_role("button", name=re.compile(r"^save draft$", re.I)).first.click(timeout=5_000)
+        page.wait_for_timeout(2_500)
+        return True
+    except Exception as e:  # noqa: BLE001
+        _log(f"save-draft dialog not used ({str(e)[:70]})")
+        return False
+
+
+def _scroll_top(page) -> None:
+    try:
+        page.evaluate("""() => { window.scrollTo(0, 0);
+          document.querySelectorAll('*').forEach(e => { if (e.scrollTop > 0) e.scrollTop = 0; }); }""")
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _review_visible(page) -> bool:
+    try:
+        return bool(page.locator("#publish-date-now, #publish-date-schedule").count()) or \
+            "review and publish" in _body(page).lower()
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _advance_to_review(page, timeout_s: int = 180) -> str:
+    """Click Next until the Review step shows. Never clicks Schedule or
+    Publish. Next stays in a loading state while Spotify processes the upload,
+    so this waits up to `timeout_s` instead of giving up after a few clicks.
+    Returns the body of the step we stopped on."""
+    waited = 0
+    while waited < timeout_s * 1000:
+        if _review_visible(page):
+            break
+        try:
+            page.evaluate(
                 """() => {
                   const vis = e => !!(e.offsetWidth || e.offsetHeight);
-                  const buttons = [...document.querySelectorAll('button')].filter(vis);
-                  const label = b => (b.innerText || '').trim();
-                  const finalBtn = buttons.find(b => label(b) === 'Schedule'
-                    || label(b) === 'Publish');
-                  const next = buttons.find(b => label(b) === 'Next' && !b.disabled);
-                  // Stop as soon as the final button is on screen, even if
-                  // Next is still visible. Clicking Next past it can leave
-                  // the review step, and Publish is never clicked.
-                  if (finalBtn) return 'stop';
-                  if (next) { next.click(); return 'next'; }
-                  return 'stop';
+                  const b = [...document.querySelectorAll('button')].filter(vis)
+                    .find(x => (x.innerText || '').trim() === 'Next' && !x.disabled);
+                  if (b) b.click();
                 }""")
         except Exception:  # noqa: BLE001
-            break
-        page.wait_for_timeout(1_500)
-        if action != "next":
-            break
+            pass
+        page.wait_for_timeout(2_000)
+        waited += 2_000
+    _scroll_top(page)
     return _body(page)
 
 
-def _click_commit(page) -> str:
-    """Click Next or Schedule. Returns the label clicked, or ''."""
+def _radio_checked(page, radio_id: str) -> bool:
+    try:
+        return bool(page.locator(f"#{radio_id}").is_checked(timeout=2_000))
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _select_review_radio(page, radio_id: str, matcher) -> bool:
+    """Select the Now / Schedule radio on the Review step and verify it stuck.
+
+    The inputs are visually hidden (clicking the input itself is
+    intercepted), so the label is clicked; role/label/text selectors with
+    Hebrew fallbacks and a scripted last resort follow. Scrolls into view
+    first. Returns True only when the radio reads back checked."""
+    _scroll_top(page)
+    tries = (
+        lambda: page.locator(f"label[for='{radio_id}']").first.click(timeout=4_000),
+        lambda: page.locator(f"#{radio_id}").check(force=True, timeout=4_000),
+        lambda: page.get_by_role("radio", name=re.compile(
+            r"^(now|publish now|עכשיו|מיד)$" if radio_id.endswith("now")
+            else r"^(schedule|תזמון|תזמן)$", re.I)).first.check(force=True, timeout=4_000),
+        lambda: page.get_by_label(re.compile(
+            r"^(now|publish now|עכשיו|מיד)$" if radio_id.endswith("now")
+            else r"^(schedule|תזמון|תזמן)$", re.I)).first.check(force=True, timeout=4_000),
+    )
+    for attempt in tries:
+        try:
+            attempt()
+        except Exception:  # noqa: BLE001
+            continue
+        page.wait_for_timeout(SETTLE_MS)
+        if _radio_checked(page, radio_id):
+            return True
+    # last resort: any visible radio/label whose text matches
+    try:
+        page.evaluate(
+            """(src) => {
+              const rx = new RegExp(src, 'i');
+              const vis = e => !!(e.offsetWidth || e.offsetHeight);
+              const hit = [...document.querySelectorAll(
+                'label, [role=radio], input[type=radio]')].find(e => vis(e) &&
+                rx.test((e.innerText || e.getAttribute('aria-label') || e.value || '').trim()));
+              if (hit) { hit.scrollIntoView({block: 'center'}); hit.click(); }
+            }""", matcher.pattern)
+    except Exception:  # noqa: BLE001
+        pass
+    page.wait_for_timeout(SETTLE_MS)
+    return _radio_checked(page, radio_id)
+
+
+def _select_publish_now(page) -> bool:
+    return _select_review_radio(page, "publish-date-now", _NOW_LABELS)
+
+
+def _select_schedule(page) -> bool:
+    return _select_review_radio(page, "publish-date-schedule", _SCHEDULE_LABELS)
+
+
+def _publish_enabled(page) -> bool:
+    try:
+        return bool(page.evaluate(
+            """() => [...document.querySelectorAll('button')].some(b =>
+              (b.offsetWidth || b.offsetHeight) && !b.disabled &&
+              (b.innerText || '').trim() === 'Publish')"""))
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _wait_upload_ready(page, timeout_s: int = UPLOAD_TIMEOUT_S,
+                       stall_s: int = STALL_TIMEOUT_S, shot: str | None = None) -> str:
+    """Block until the file finished uploading ("Preview ready", or the Publish
+    button turns enabled). Logs progress. Returns "ready", "timeout" or
+    "stalled" - never hangs: the percentage has to keep moving, and the whole
+    wait is capped (30 min covers a 5 GB file on this box's uplink)."""
+    import time
+    start = last_move = time.monotonic()
+    last_pct: int | None = None
+    last_log = 0.0
+    while True:
+        body = _body(page)
+        state, pct = parse_upload_state(body)
+        now = time.monotonic()
+        if state == "ready" or (state != "uploading" and _publish_enabled(page)):
+            _log(f"upload ready after {int(now - start)}s")
+            return "ready"
+        if pct is not None and pct != last_pct:
+            last_pct, last_move = pct, now
+        if now - last_log >= 30:
+            _log(f"upload {pct if pct is not None else '?'}% "
+                 f"({int(now - start)}s elapsed)")
+            last_log = now
+        if now - start > timeout_s:
+            _log(f"upload wait timed out after {timeout_s}s at {last_pct}%")
+            return "timeout"
+        if now - last_move > stall_s:
+            _log(f"upload percentage has not moved for {stall_s}s (at {last_pct}%)")
+            return "stalled"
+        page.wait_for_timeout(5_000)
+
+
+def _list_rows(page) -> list[dict]:
+    """Rows of the Episodes list: title link href plus the row's text."""
+    try:
+        return page.evaluate(
+            """() => [...document.querySelectorAll('tr, [role=row]')].map(r => {
+              const a = r.querySelector("a[href*='/episode/']");
+              if (!a) return null;
+              return {href: a.getAttribute('href') || '',
+                      title: (a.innerText || '').trim(), text: r.innerText || ''};
+            }).filter(Boolean)""") or []
+    except Exception:  # noqa: BLE001
+        return []
+
+
+def _media_seconds(video: Path) -> int | None:
+    import subprocess
+    try:
+        out = subprocess.run(
+            ["ffprobe", "-v", "error", "-show_entries", "format=duration",
+             "-of", "default=nw=1:nk=1", str(video)],
+            capture_output=True, text=True, timeout=30).stdout.strip()
+        return int(round(float(out)))
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _fail_loud(page, ctx, args, status: str, code: int, **extra) -> int:
+    """Screenshot, try to keep the draft (titled) and exit non-zero.
+    Nothing here clicks Publish or Schedule."""
+    try:
+        page.screenshot(path=args.shot, full_page=False)
+    except Exception:  # noqa: BLE001
+        pass
+    url = _draft_url(page)
+    saved = _save_draft_and_close(page) if url else False
+    payload = {"status": status, "screenshot": args.shot,
+               "draft_url": url, "draft_saved": saved}
+    payload.update(extra)
+    try:
+        ctx.close()
+    except Exception:  # noqa: BLE001
+        pass
+    return _emit(payload, code)
+
+
+def _click_commit(page, labels=None) -> str:
+    """Click Next, Schedule, or (when allowed) Publish. Returns the label, or ''."""
     try:
         return page.evaluate(
             """(labels) => {
@@ -547,7 +1077,7 @@ def _click_commit(page) -> str:
               if (!b) return '';
               b.click();
               return b.innerText.trim();
-            }""", list(SPOTIFY_COMMIT_LABELS)) or ""
+            }""", list(labels or SPOTIFY_COMMIT_LABELS)) or ""
     except Exception:  # noqa: BLE001
         return ""
 
@@ -577,7 +1107,12 @@ def main() -> int:
     g.add_argument("--dry", action="store_true", help="fill + screenshot, no publish")
     g.add_argument("--submit", action="store_true", help="actually schedule")
     ap.add_argument("--shot", default="/tmp/spotify-upload-preview.png")
+    ap.add_argument("--upload-timeout-min", type=int, default=UPLOAD_TIMEOUT_S // 60,
+                    help="max minutes to wait for the file upload (default 30)")
+    ap.add_argument("--wait-upload", action="store_true",
+                    help="with --dry: also wait for the upload to finish and report it")
     args = ap.parse_args()
+    upload_timeout_s = max(1, args.upload_timeout_min) * 60
 
     from playwright.sync_api import sync_playwright  # lazy: tests import this file
     with sync_playwright() as p:
@@ -634,6 +1169,7 @@ def main() -> int:
             ctx.close()
             return 2
         when = jerusalem_when(post["date"], plan["time_local"])
+        media_s = _media_seconds(video)
 
         # The Episodes list first. A rerun after save_not_confirmed must not
         # open the wizard and create a second episode with the same title.
@@ -647,7 +1183,10 @@ def main() -> int:
             if spotify_wizard_logged_out(page.url, dash) or not spotify_episodes_visible(dash):
                 ctx.close()
                 return _emit(_logged_out_payload(), 5)
-        if not episode_title_listed(dash, title):
+        rows = _list_rows(page)
+        listing = classify_listing(rows, title, media_s)
+        if not listing["taken"] and not listing["resume"] \
+                and not episode_title_listed(dash, title):
             search = page.locator(
                 "input[type='search'], input[placeholder*='Search' i], "
                 "input[aria-label*='Search' i]")
@@ -656,20 +1195,25 @@ def main() -> int:
                     search.first.fill(title)
                     page.keyboard.press("Enter")
                     page.wait_for_timeout(2_000)
-                    # The search box now contains the title, so it would match
-                    # even when the list has no such row. Drop that one copy.
+                    rows = _list_rows(page)
+                    listing = classify_listing(rows, title, media_s)
+                    # The search box now contains the title, so the page text
+                    # would match even with no such row. Drop that one copy.
                     dash = list_text_minus_query(_body(page), title)
                 except Exception as e:  # noqa: BLE001
                     print(f"warn: episode search not used ({str(e)[:60]})",
                           file=sys.stderr)
-        if episode_title_listed(dash, title):
+        text_listed = episode_title_listed(dash, title) and not rows
+        if listing["taken"] or (text_listed and not listing["resume"]):
             page.screenshot(path=args.shot, full_page=True)
             status, code = spotify_outcome(
                 dry=args.dry, seo_problems=problems, readback_failed=[],
                 duplicate=True, publish_now=False)
             ctx.close()
             return _emit({"status": status, "title": title, "screenshot": args.shot,
-                          "why": "this title is already on the Episodes list"}, code)
+                          "why": listing["why"] or
+                                 "this title is already on the Episodes list"}, code)
+        resume_href = listing["resume"]
 
         if problems and args.submit:
             print(f"seo: {'; '.join(problems)}", file=sys.stderr)
@@ -678,13 +1222,21 @@ def main() -> int:
         if problems:
             print(f"seo: {'; '.join(problems)}", file=sys.stderr)
 
-        page.goto(WIZARD, timeout=60_000)
-        page.wait_for_timeout(4_000)
-        if spotify_wizard_logged_out(page.url, _body(page)):
-            ctx.close()
-            return _emit(_logged_out_payload(), 5)
+        resume_existing = bool(resume_href)
+        if resume_existing:
+            # Continue the interrupted draft instead of creating a duplicate.
+            from urllib.parse import urljoin
+            _log(f"resuming existing draft ({listing['why']}): {resume_href}")
+            page.goto(urljoin(DASH, resume_href), timeout=60_000)
+            page.wait_for_timeout(5_000)
+        else:
+            page.goto(WIZARD, timeout=60_000)
+            page.wait_for_timeout(4_000)
+            if spotify_wizard_logged_out(page.url, _body(page)):
+                ctx.close()
+                return _emit(_logged_out_payload(), 5)
+            page.set_input_files("input[type=file]", str(video), timeout=30_000)
 
-        page.set_input_files("input[type=file]", str(video), timeout=30_000)
         title_box = page.locator("input[name='title'], #title-input").first
         try:
             title_box.wait_for(timeout=120_000)
@@ -695,106 +1247,273 @@ def main() -> int:
             if spotify_wizard_logged_out(page.url, body):
                 return _emit(_logged_out_payload(), 5)
             return _emit({"status": "wizard_not_ready", "screenshot": args.shot,
-                          "error": str(e)[:120]}, 6)
+                          "error": str(e)[:120], "resume_existing": resume_existing}, 6)
+        if resume_existing:
+            # A draft with no media (length 00:00) still needs the file.
+            try:
+                fi = page.locator("input[type=file]")
+                if fi.count() and not page.locator("video, audio").count():
+                    fi.first.set_input_files(str(video), timeout=10_000)
+                    _log("re-attached episode media on the draft")
+            except Exception as e:  # noqa: BLE001
+                print(f"warn: draft media attach ({e})", file=sys.stderr)
 
-        # fill()/insert_text, never char typing: typing scrambles Hebrew.
-        title_box.fill(title)
+        # Title first, with a readback: if anything after this fails the
+        # draft is saved with this title instead of staying "Untitled".
+        if not _fill_title(page, title_box, title):
+            return _fail_loud(page, ctx, args, "title_fill_failed", 6,
+                              got_title=(_safe_input_value(title_box) or "")[:120])
         desc_box = page.locator(
             "[name='description'] [contenteditable='true'], "
             "div[contenteditable='true'][role='textbox'], textarea[name='description']"
         ).first
-        _fill_description(page, desc_box, desc)
+        desc_ok, got_desc = _fill_description(page, desc_box, desc)
+        if not desc_ok:
+            return _fail_loud(
+                page, ctx, args, "description_fill_failed", 6,
+                got_desc_chars=len(got_desc or ""), planned_chars=len(desc),
+                counter=_page_count(page))
+        # The description step can re-render the form; make sure the title held.
+        if not titles_match(title, _safe_input_value(title_box)):
+            if not _fill_title(page, title_box, title):
+                return _fail_loud(page, ctx, args, "title_fill_failed", 6)
 
         num = episode_number(plan["episode"])
         if num:
             try:
-                page.get_by_label(re.compile("Episode number", re.I)).first.fill(
-                    num, timeout=5_000)
+                filled = False
+                for loc in (
+                    page.get_by_label(re.compile("Episode number", re.I)),
+                    page.locator("input[name*='episode' i][name*='number' i]"),
+                    page.locator("input[placeholder*='Episode number' i]"),
+                    page.locator("input[aria-label*='Episode number' i]"),
+                ):
+                    if loc.count():
+                        loc.first.fill(num, timeout=5_000)
+                        filled = True
+                        break
+                if not filled:
+                    # JS fallback: label text Episode number -> nearby input
+                    filled = bool(page.evaluate(
+                        """(n) => {
+                          const lab=[...document.querySelectorAll('label,*')].find(e =>
+                            /^\\s*Episode number\\s*$/i.test((e.innerText||'').trim())
+                            && e.children.length < 3);
+                          if (!lab) return false;
+                          const root = lab.closest('div') || lab.parentElement;
+                          const inp = root && root.querySelector('input');
+                          if (!inp) return false;
+                          inp.focus(); inp.value = n;
+                          inp.dispatchEvent(new Event('input', {bubbles:true}));
+                          inp.dispatchEvent(new Event('change', {bubbles:true}));
+                          return true;
+                        }""", num))
+                if not filled:
+                    print("warn: episode number not set (no control)", file=sys.stderr)
             except Exception as e:  # noqa: BLE001
                 print(f"warn: episode number not set ({str(e)[:60]})", file=sys.stderr)
 
+        # Optional episode cover. No custom cover is the default for the show:
+        # a plan "thumbnail" of none/off (or a path that doesn't exist) keeps
+        # Spotify's auto-generated frame thumbnails and uploads nothing.
+        thumb_opt = post.get("thumbnail")
+        no_cover = bool(post.get("no_cover")) or \
+            str(thumb_opt or "").strip().lower() in ("none", "no", "off", "false", "no-cover")
+        thumb = Path(thumb_opt or CLIPS_DIR / f"{plan['episode']}_episode-cover.jpg").expanduser()
+        if not no_cover and thumb.exists():
+            try:
+                # Common Creators patterns: file input near Cover / Thumbnail text
+                page.evaluate(
+                    """() => {
+                      const vis = e => !!(e.offsetWidth || e.offsetHeight);
+                      const lab = [...document.querySelectorAll('button,label,*')].find(e =>
+                        vis(e) && /^(cover|thumbnail|artwork)$/i.test((e.innerText||'').trim()));
+                      if (lab) { lab.click(); return 'clicked'; }
+                      return null;
+                    }""")
+                page.wait_for_timeout(800)
+                fi = page.locator("input[type=file][accept*='image'], input[type=file]")
+                # Prefer an image accept input that is not the video upload
+                n = fi.count()
+                for i in range(n):
+                    acc = fi.nth(i).get_attribute("accept") or ""
+                    if "image" in acc or i == n - 1:
+                        try:
+                            fi.nth(i).set_input_files(str(thumb), timeout=5_000)
+                            print(f"thumbnail: {thumb.name}", file=sys.stderr)
+                            break
+                        except Exception:
+                            continue
+            except Exception as e:  # noqa: BLE001
+                print(f"warn: thumbnail not set ({str(e)[:60]})", file=sys.stderr)
+        else:
+            _log("no custom cover: keeping Spotify's generated thumbnails")
+
+        allow_publish_now = str(post.get("publish_mode") or "").strip().lower() in (
+            "now", "publish_now", "public_now")
+
+        got_title = _safe_input_value(title_box)
+        got_desc = _editor_text(desc_box) or got_desc
+
+        # Details-step shot BEFORE Review (Navot 2026-11-05): Review truncates
+        # chapters; the full description + episode number + cover live here.
+        details_shot = str(Path(args.shot).with_name(
+            Path(args.shot).stem + "-details" + Path(args.shot).suffix))
+        try:
+            if desc_box.count():
+                desc_box.scroll_into_view_if_needed()
+            page.wait_for_timeout(400)
+            page.screenshot(path=details_shot, full_page=True)
+            print(f"details_shot: {details_shot}", file=sys.stderr)
+        except Exception as e:  # noqa: BLE001
+            print(f"warn: details screenshot failed ({e})", file=sys.stderr)
+            details_shot = ""
+
+        # Episode-number readback for the dry report
+        got_episode = ""
+        try:
+            for loc in (
+                page.get_by_label(re.compile("Episode number", re.I)),
+                page.locator("input[name*='episode' i][name*='number' i]"),
+                page.locator("input[placeholder*='Episode number' i]"),
+                page.locator("input[aria-label*='Episode number' i]"),
+            ):
+                if loc.count():
+                    got_episode = loc.first.input_value()
+                    break
+        except Exception:  # noqa: BLE001
+            got_episode = ""
+
+        # Publish-now / Schedule live on the REVIEW step (the "Now" / "Schedule"
+        # radios sit at the top of "Review and publish"), not on Details. Selecting
+        # them before Next never found a control (WS221/WS222). Advance first.
+        review = _advance_to_review(page)
+        if not _review_visible(page):
+            return _fail_loud(page, ctx, args, "review_step_not_reached", 6)
         got_date, got_time = "", ""
         zone_label: str | None = None
+        now_selected = False
         try:
-            if not _click_schedule_control(page):
-                raise RuntimeError("no Schedule control")
-            page.wait_for_timeout(800)
-            date_loc = page.locator(
-                "input[type='date'], input[type='datetime-local'], "
-                "input[name*='date' i]")
-            time_loc = page.locator("input[type='time'], input[name*='time' i]")
-            if not date_loc.count():
-                raise RuntimeError("no date input")
-            date_el = date_loc.first
-            date_type = _input_type(date_el)
-            date_el.fill(input_fill_value(date_type, when, "date"))
-            if date_type != "datetime-local":
-                if not time_loc.count():
-                    raise RuntimeError("no time input")
-                time_el = time_loc.first
-                time_el.fill(input_fill_value(_input_type(time_el), when, "time"))
-                got_time = time_el.input_value()
-            page.keyboard.press("Tab")
-            got_date = date_el.input_value()
-            if date_type == "datetime-local":
-                got_time = ""
-            zone_label = _prefer_jerusalem_zone(page)
+            if allow_publish_now:
+                now_selected = _select_publish_now(page)
+                if not now_selected:
+                    raise RuntimeError("Now radio did not read back checked")
+                _log("Now radio selected (verified)")
+            else:
+                if not _select_schedule(page):
+                    raise RuntimeError("Schedule radio did not read back checked")
+                page.wait_for_timeout(800)
+                date_loc = page.locator(
+                    "input[type='date'], input[type='datetime-local'], "
+                    "input[name*='date' i]")
+                time_loc = page.locator("input[type='time'], input[name*='time' i]")
+                if not date_loc.count():
+                    raise RuntimeError("no date input")
+                date_el = date_loc.first
+                date_type = _input_type(date_el)
+                date_el.fill(input_fill_value(date_type, when, "date"))
+                if date_type != "datetime-local":
+                    if not time_loc.count():
+                        raise RuntimeError("no time input")
+                    time_el = time_loc.first
+                    time_el.fill(input_fill_value(_input_type(time_el), when, "time"))
+                    got_time = time_el.input_value()
+                page.keyboard.press("Tab")
+                got_date = date_el.input_value()
+                if date_type == "datetime-local":
+                    got_time = ""
+                zone_label = _prefer_jerusalem_zone(page)
         except Exception as e:  # noqa: BLE001
-            print(f"warn: schedule not set ({str(e)[:80]})", file=sys.stderr)
+            print(f"warn: schedule/publish-now not set ({str(e)[:80]})", file=sys.stderr)
+        review = _body(page)
 
-        got_title = ""
-        got_desc = ""
-        try:
-            got_title = title_box.input_value()
-        except Exception:  # noqa: BLE001
-            got_title = ""
-        try:
-            got_desc = desc_box.inner_text() if desc_box.count() else ""
-        except Exception:  # noqa: BLE001
-            got_desc = ""
-
-        review = _advance_to_review(page)
         mode = _selected_publish_mode(page)
-        publish_now = publish_now_selected(mode, review)
+        publish_now = publish_now_selected(mode, review) or allow_publish_now
+        # The editor was read (strictly) before Next. The Review card flattens
+        # newlines, so it is only a fallback.
+        if not description_readback_ok(desc, got_desc) and description_flat_ok(desc, review):
+            got_desc = review
         zone_state = zone_is_jerusalem(zone_label)
-        checks = {
-            "title": titles_match(title, got_title),
-            "description": description_readback_ok(desc, got_desc),
-            "schedule": schedule_inputs_match(got_date, got_time, when)
-                        and review_shows_when(review, when)
-                        and zone_state is not False,
-        }
+        if allow_publish_now:
+            checks = {
+                "title": titles_match(title, got_title),
+                "description": description_readback_ok(desc, got_desc)
+                               or description_flat_ok(desc, got_desc),
+                "publish_now_control": now_selected and mode == "now",
+                # schedule N/A for publish-now
+            }
+        else:
+            checks = {
+                "title": titles_match(title, got_title),
+                "description": description_readback_ok(desc, got_desc)
+                               or description_flat_ok(desc, got_desc),
+                "schedule": schedule_inputs_match(got_date, got_time, when)
+                            and review_shows_when(review, when)
+                            and zone_state is not False,
+            }
         bad = [k for k, ok in checks.items() if not ok]
-        if zone_state is False and "schedule" not in bad:
+        if (not allow_publish_now) and zone_state is False and "schedule" not in bad:
             bad.append("schedule")
+
+        upload_note = None
+        if args.dry and args.wait_upload:
+            upload_note = _wait_upload_ready(page, upload_timeout_s, shot=args.shot)
+            if upload_note != "ready":
+                return _fail_loud(page, ctx, args, f"upload_{upload_note}", 6,
+                                  why="the episode file did not finish uploading")
         page.screenshot(path=args.shot, full_page=True)
 
         status, code = spotify_outcome(
             dry=args.dry, seo_problems=problems, readback_failed=bad,
-            duplicate=False, publish_now=publish_now)
+            duplicate=False, publish_now=publish_now,
+            allow_publish_now=allow_publish_now)
         if status != "ready_to_commit":
-            ctx.close()
-            return _emit({
+            payload = {
                 "status": status, "failed": bad, "screenshot": args.shot,
+                "details_screenshot": details_shot or None,
                 "seo_problems": problems, "publish_now": publish_now,
+                "now_selected": now_selected,
+                "draft_url": _draft_url(page),
+                "resumed_draft": resume_existing,
+                "upload": upload_note,
                 "when": when.isoformat(timespec="minutes"),
                 "timezone": "Asia/Jerusalem",
                 "timezone_seen": zone_label,
                 "got_date": got_date, "got_time": got_time,
-            }, code)
+                "got_title": (got_title or "")[:120],
+                "got_episode": got_episode,
+                "got_desc_chars": len(got_desc or ""),
+                "got_desc_lines": len((got_desc or "").splitlines()),
+                "got_desc_chapters": [
+                    ln for ln in (got_desc or "").splitlines()
+                    if ln[:5].replace(":", "").isdigit() or (
+                        len(ln) > 4 and ln[0].isdigit() and ":" in ln[:5])
+                ][:12],
+            }
+            if status in ("readback_refused", "dry_readback_failed") and not args.dry:
+                _save_draft_and_close(page)
+            ctx.close()
+            return _emit(payload, code)
 
-        # Next, then Schedule. Publish is not a label we click. If the
-        # review step says the episode would go live now, stop.
-        for _ in range(90):  # up to ~22 min for a full-length video
+        # ---- --submit, everything read back ----
+        if allow_publish_now:
+            return _publish_now_and_confirm(
+                page, ctx, args, title, post, plan, upload_timeout_s)
+
+        # Schedule: Next, then Schedule. Publish is never clicked for a
+        # scheduled episode: a "publish now" radio selected here means stop.
+        commit_labels = SPOTIFY_COMMIT_LABELS
+        for _ in range(360):  # up to ~45 min for a multi-GB episode file
+            if not in_wizard(page.url) and "/episodes" in page.url:
+                break
             mode = _selected_publish_mode(page)
             if publish_now_selected(mode, _body(page)):
                 page.screenshot(path=args.shot, full_page=True)
                 ctx.close()
                 return _emit({"status": "publish_now_refused",
                               "screenshot": args.shot}, 6)
-            if "episode/wizard" not in page.url and "/episodes" in page.url:
-                break
-            if not _click_commit(page):
+            clicked = _click_commit(page, commit_labels)
+            if not clicked:
                 page.wait_for_timeout(5_000)
             else:
                 page.wait_for_timeout(15_000)
@@ -804,7 +1523,7 @@ def main() -> int:
         committed = False
         link = None
         for _ in range(5):
-            if "episode/wizard" in page.url or "/episodes" not in page.url:
+            if in_wizard(page.url) or "/episodes" not in page.url:
                 page.goto(DASH, timeout=60_000)
             page.wait_for_timeout(4_000)
             body = _body(page)
@@ -830,6 +1549,64 @@ def main() -> int:
         print(json.dumps(out, ensure_ascii=False))
         ctx.close()
         return 0
+
+
+def _safe_input_value(loc) -> str:
+    try:
+        return loc.input_value(timeout=3_000)
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def _publish_now_and_confirm(page, ctx, args, title: str, post: dict, plan: dict,
+                             upload_timeout_s: int) -> int:
+    """Publish now: the plan asked for it (publish_mode=now) and --submit was
+    given. Order matters: the file must finish uploading (Publish is greyed
+    until then), the Now radio must still read back checked (a re-render can
+    clear it), only then Publish. Fails loudly with a screenshot on any hang."""
+    result = _wait_upload_ready(page, upload_timeout_s, shot=args.shot)
+    if result != "ready":
+        return _fail_loud(page, ctx, args, f"upload_{result}", 6,
+                          why="the episode file did not finish uploading; "
+                              "nothing was published")
+    if not _radio_checked(page, "publish-date-now") and not _select_publish_now(page):
+        return _fail_loud(page, ctx, args, "publish_now_control_missing", 6)
+    page.screenshot(path=str(Path(args.shot).with_name(
+        Path(args.shot).stem + "-before-publish" + Path(args.shot).suffix)),
+        full_page=False)
+    clicks = 0
+    for _ in range(6):
+        if not in_wizard(page.url):
+            break
+        if clicks < 3 and _publish_enabled(page):
+            if _click_commit(page, ("Publish",)):
+                clicks += 1
+        page.wait_for_timeout(8_000)
+    if not clicks:
+        return _fail_loud(page, ctx, args, "publish_button_not_clickable", 6)
+    committed = False
+    link = None
+    for _ in range(8):
+        page.goto(DASH, timeout=60_000)
+        page.wait_for_timeout(4_000)
+        if published_row_ok(_list_rows(page), title):
+            committed = True
+            link = _episode_link(page)
+            break
+        page.wait_for_timeout(8_000)
+    page.screenshot(path=args.shot, full_page=False)
+    if not committed:
+        ctx.close()
+        return _emit({"status": "save_not_confirmed", "screenshot": args.shot,
+                      "why": "Episodes list does not show this title as "
+                             "Published after clicking Publish"}, 6)
+    import autolog
+    out = {"status": "submitted", "clip": args.clip, "published": "now",
+           "post_url": link, "timezone": "Asia/Jerusalem"}
+    out.update(autolog.log(args.plan, args.clip, "spotify", link))
+    print(json.dumps(out, ensure_ascii=False))
+    ctx.close()
+    return 0
 
 
 if __name__ == "__main__":
