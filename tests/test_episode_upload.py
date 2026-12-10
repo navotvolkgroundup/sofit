@@ -273,3 +273,185 @@ def test_youtube_selects_text_in_the_dom_not_with_a_mac_chord():
     assert "Control+A" not in code
     assert "SELECT_TEXTBOX_JS" in code
     assert "SELECT_INPUT_JS" in code
+
+
+# --- Spotify wizard robustness (WS221 hang, WS222 empty description) ----------
+
+PLANNED_DESC = "פתיחה\n\n0:00 פתיחה\n3:10 נושא\n12:40 סיום\n\n#פודקאסט #הייטק"
+
+
+def test_strict_readback_still_rejects_merged_chapters_but_review_card_is_flat():
+    merged = "פתיחה 0:00 פתיחה 3:10 נושא 12:40 סיום #פודקאסט #הייטק"
+    assert not sp.description_readback_ok(PLANNED_DESC, merged)
+    # Only the Review card, which flattens newlines, may use the loose check.
+    assert sp.description_flat_ok(PLANNED_DESC, merged)
+    assert not sp.description_flat_ok(PLANNED_DESC, "")
+    assert not sp.description_flat_ok(PLANNED_DESC, merged.replace("3:10 נושא", ""))
+    assert not sp.description_flat_ok(PLANNED_DESC, merged.replace("#הייטק", "#אחר"))
+
+
+def test_editor_counter_and_upload_state_parsers():
+    assert sp.parse_char_count("Description\n0 / 4000\nThumbnails") == 0
+    assert sp.parse_char_count("x 1,499 / 4000") == 1499
+    assert sp.parse_char_count("53 / 200\n0 / 4000") == 0
+    assert sp.parse_char_count("no counter") is None
+    assert sp.parse_upload_state("Uploading (54%)\nAbout 18 seconds") == ("uploading", 54)
+    assert sp.parse_upload_state("Preview ready!") == ("ready", 100)
+    assert sp.parse_upload_state("Review and publish") == ("unknown", None)
+    # An empty editor reads as 0 even though the page looks normal: refuse it.
+    assert not sp.description_count_ok(PLANNED_DESC, 0)
+    assert sp.description_count_ok(PLANNED_DESC, len(PLANNED_DESC))
+    assert sp.description_count_ok(PLANNED_DESC, None)
+    assert sp.editor_is_empty("What else do you want your audience to know?", None)
+    assert sp.editor_is_empty("\ufeff", 0)
+    assert not sp.editor_is_empty("hello", 5)
+
+
+def test_episodes_list_classification_resumes_drafts_and_refuses_duplicates():
+    t = "כותרת | פרק 222"
+
+    def row(title, status, length, href="/pod/show/X/episode/ID/wizard"):
+        return {"href": href, "title": title,
+                "text": f"{title}\n\t\n{status}\n\t\n12/10/26\n\tVideo\t{length}\t0\t0"}
+
+    assert sp.media_seconds("53:20") == 3200 and sp.media_seconds("01:14:04") == 4444
+    assert sp.media_seconds("x") is None
+    # Published/scheduled with this title: never create a second one.
+    assert sp.classify_listing([row(t, "Published", "53:20", "/e/ID/details")], t, 3200)["taken"]
+    assert sp.classify_listing([row(t, "Scheduled", "53:20")], t, 3200)["taken"]
+    # A draft with this title is resumed.
+    got = sp.classify_listing([row(t, "Draft", "53:20", "/e/D1/wizard")], t, 3200)
+    assert got["resume"] == "/e/D1/wizard" and not got["taken"]
+    # An interrupted run leaves "Untitled" with the media length: resume it, newest first.
+    rows = [row("Untitled", "Draft", "53:19", "/e/D2/wizard"),
+            row("Untitled", "Draft", "00:06", "/e/D3/wizard")]
+    assert sp.classify_listing(rows, t, 3200)["resume"] == "/e/D2/wizard"
+    # Another draft of a different length is somebody else's: leave it alone.
+    assert sp.classify_listing([row("Untitled", "Draft", "00:06", "/e/D3/wizard")],
+                               t, 3200)["resume"] is None
+    assert sp.classify_listing([row("Other episode", "Draft", "53:20")], t, 3200)["resume"] is None
+    # A title that merely says "draft" is not a draft.
+    tricky = "A draft of the future"
+    assert sp.classify_listing([row(tricky, "Published", "10:00", "/e/P/details")],
+                               tricky, 600)["taken"]
+    assert sp.published_row_ok([row(t, "Published", "53:20")], t)
+    assert not sp.published_row_ok([row(t, "Draft", "53:20")], t)
+
+
+def test_wizard_url_with_or_without_draft_id():
+    base = "https://creators.spotify.com/pod/show/SHOW"
+    assert sp.in_wizard("https://creators.spotify.com/pod/dashboard/episode/wizard")
+    assert sp.in_wizard(f"{base}/episode/2JtVd7y5fpi3nPY2jIPvgv/wizard")
+    assert not sp.in_wizard(f"{base}/episodes")
+    assert not sp.in_wizard(f"{base}/episode/2JtVd7y5fpi3nPY2jIPvgv/details")
+    wiz_id = f"{base}/episode/abc/wizard"
+    assert not sp.spotify_committed(wiz_id, f"{TITLE}\nOctober 30, 2026", TITLE, WHEN, None)
+
+
+def test_radio_labels_have_hebrew_fallbacks():
+    assert sp.label_is_now("Now") and sp.label_is_now(" עכשיו ")
+    assert not sp.label_is_now("Schedule")
+    assert sp.label_is_schedule("Schedule") and sp.label_is_schedule("תזמון")
+
+
+class _Kbd:
+    def __init__(self, box):
+        self.box = box
+
+    def press(self, key):
+        if key == "Backspace" and self.box.selected:
+            self.box.text, self.box.selected = "", False
+        elif key == "Control+A":
+            self.box.selected = True
+        elif key == "Enter":
+            self.box.text += "\n"
+
+    def insert_text(self, t):
+        self.box.text += t
+
+
+class _Box:
+    """A contenteditable whose first `noop` programmatic inserts do nothing
+    (the silent fill() no-op that left WS222's description at 0/4000)."""
+
+    def __init__(self, noop=0, text=""):
+        self.text, self.noop, self.selected = text, noop, False
+
+    def wait_for(self, **kw): pass
+    def get_attribute(self, name): return "true"
+    def click(self, **kw): pass
+    def inner_text(self, **kw): return self.text
+
+    def evaluate(self, script, arg=None):
+        if arg is None:
+            return "div"
+        if self.noop:
+            self.noop -= 1
+        else:
+            self.text = arg
+        return None
+
+
+class _Page:
+    def __init__(self, box):
+        self.box = box
+        self.keyboard = _Kbd(box)
+
+    def wait_for_timeout(self, ms): pass
+    def inner_text(self, sel): return f"Description\n{len(self.box.text)} / 4000\n"
+    def evaluate(self, script, arg=None): raise RuntimeError("no clipboard")
+
+
+def test_description_fill_retries_a_silent_noop_and_verifies(capsys):
+    box = _Box(noop=1)
+    ok, got = sp._fill_description(_Page(box), box, PLANNED_DESC)
+    assert ok and got == PLANNED_DESC
+    assert "attempt 1" in capsys.readouterr().err
+
+
+def test_description_fill_refuses_when_every_attempt_lands_nothing():
+    box = _Box(noop=99)
+    page = _Page(box)
+    page.keyboard.insert_text = lambda t: None  # the keyboard path swallows it too
+    ok, got = sp._fill_description(page, box, PLANNED_DESC, attempts=4)
+    assert not ok and got == ""
+
+
+def test_description_fill_replaces_leftover_text_instead_of_appending():
+    box = _Box(text="old leftover")
+    ok, got = sp._fill_description(_Page(box), box, PLANNED_DESC)
+    assert ok and got == PLANNED_DESC
+
+
+def test_upload_wait_logs_progress_and_stops_on_ready_stall_and_timeout(monkeypatch, capsys):
+    import time
+
+    class Clock:
+        now = 0.0
+
+    monkeypatch.setattr(time, "monotonic", lambda: Clock.now)
+
+    class P:
+        def __init__(self, bodies):
+            self.bodies = bodies
+            self.i = 0
+
+        def wait_for_timeout(self, ms):
+            Clock.now += ms / 1000
+            self.i += 1
+
+        def inner_text(self, sel):
+            return self.bodies[min(self.i, len(self.bodies) - 1)]
+
+        def evaluate(self, script, *a):
+            return False  # Publish never enabled by itself
+
+    Clock.now = 0.0
+    assert sp._wait_upload_ready(
+        P(["Uploading (10%)", "Uploading (54%)", "Preview ready!"]), 600, 300) == "ready"
+    Clock.now = 0.0
+    assert sp._wait_upload_ready(P(["Uploading (54%)"]), 600, 120) == "stalled"
+    Clock.now = 0.0
+    moving = [f"Uploading ({i}%)" for i in range(1, 99)]
+    assert sp._wait_upload_ready(P(moving), 60, 600) == "timeout"
+    assert "upload" in capsys.readouterr().err
